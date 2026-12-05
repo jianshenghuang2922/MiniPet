@@ -16,14 +16,29 @@
  *   主进程只负责: 窗口 / 托盘 / 右键菜单 / 配置读写。
  */
 
-const { app, BrowserWindow, ipcMain, Menu, Tray, screen, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, Tray, screen, nativeImage, shell, dialog, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 
-const ROOT = __dirname;
-const CONFIG_PATH = path.join(ROOT, 'config.json');
+const ROOT = __dirname;                                    // 应用代码目录 (打包后 = resources/app)
 const META_PATH = path.join(ROOT, 'assets', 'pet.json');
+
+/**
+ * 配置文件必须落在"用户数据目录", 不能落在应用目录。
+ *
+ * 老版本是 path.join(__dirname, 'config.json') —— 开发态没事(项目根目录可写),
+ * 打包成便携版之后就是 resources/app/config.json。用户只要把 zip 解压到
+ * C:\Program Files\ 这类只读目录, writeFileSync 就会抛 EPERM/EACCES, 而
+ * saveConfig() 只 console.error 一句就咽下去了 —— 用户拖完滑杆重启, 设置全丢,
+ * 界面上却一句提示都没有。解压到普通目录时一切正常, 所以这个坑一直没暴露。
+ *
+ * app.getPath('userData') 在 Windows 上是 %APPDATA%\minipet (目录名取自
+ * package.json 的 name), 一定可写, 而且跟"是否打包 / 解压到哪儿"完全无关。
+ * 实测这个 API 在 app ready 之前就能取到值, 所以模块顶层直接用是安全的。
+ */
+const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
+const LEGACY_CONFIG_PATH = path.join(ROOT, 'config.json');   // 老版本的位置, 只用于一次性迁移
 
 const DEFAULT_CONFIG = {
   petWidth: 150,        // 虫子显示宽度 (px)
@@ -40,6 +55,16 @@ const DEFAULT_CONFIG = {
   autoStart: false,     // 开机自启动
   remindAt: null,       // 定时提醒的触发时刻 (epoch ms), null = 未设置
   remindText: '时间到了！', // 到点时虫子在头顶喊出来的那句话
+  chatty: true,         // 互动模式: 隔一阵子随机冒一句日常话
+  chattyEvery: 3,       // 闲聊的基准间隔 (分钟), 实际会在上下浮动
+  chatLines: [],        // 用户自己加的常用语, 会掺进闲聊里一起说
+  aware: true,          // 对鼠标有反应: 注视 / 怕痒 / 被戳烦了会跑
+  sitWarn: true,        // 久坐提醒
+  sitWarnMin: 90,       // 连续无操作多少分钟算久坐
+  focusWork: 25,        // 一次专注多少分钟
+  focusBreak: 5,        // 专注之间的休息时长
+  focusPhase: null,     // 'work' | 'break' | null
+  focusUntil: null,     // 当前阶段结束时刻 (epoch ms)
   // 显卡驱动有问题 / Chromium 沙箱起不来时可以打开, 强制走软件渲染
   disableGpu: false
 };
@@ -140,26 +165,141 @@ app.on('render-process-gone', (_e, wc, details) => {
 
 // ---------------------------------------------------------------- 配置
 
+/**
+ * 最近一次配置出错的信息, 会通过 panel:init / panel:sync 发给控制台显示成横幅。
+ * 没出错时是 null。
+ *   { kind: 'read' | 'write', message, path }
+ */
+let configError = null;
+
+let writeErrorDialogShown = false;   // 对话框只弹一次, 拖滑杆时别刷屏
+let writeErrorPending = false;       // ready 之前就失败了, 等 ready 再弹
+
+/** 首次升级时把老位置的 config.json 搬到新位置。只在"新位置还没有配置"时搬一次。 */
+function migrateLegacyConfig() {
+  try {
+    if (fs.existsSync(CONFIG_PATH)) return false;
+    if (!fs.existsSync(LEGACY_CONFIG_PATH)) return false;
+    const raw = fs.readFileSync(LEGACY_CONFIG_PATH, 'utf8');
+    JSON.parse(raw);                                  // 老文件本身就是坏的, 别搬
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, raw, 'utf8');
+    console.log('[MiniPet] 旧配置已迁移: ' + LEGACY_CONFIG_PATH + ' -> ' + CONFIG_PATH);
+    return true;
+  } catch (err) {
+    console.error('[MiniPet] 迁移旧配置失败(忽略, 继续用默认值):', err.message);
+    return false;
+  }
+}
+
+function configDir() {
+  return path.dirname(CONFIG_PATH);
+}
+
+/** 打开配置文件; 文件还没落盘(第一次启动就写失败)就退而求其次打开目录 */
+function openConfigFile() {
+  try {
+    if (fs.existsSync(CONFIG_PATH)) { shell.openPath(CONFIG_PATH); return; }
+  } catch (err) { /* 落到下面打开目录 */ }
+  openConfigFolder();
+}
+
+function openConfigFolder() {
+  try {
+    fs.mkdirSync(configDir(), { recursive: true });
+  } catch (err) { /* 建不出来就让 openPath 自己报错 */ }
+  shell.openPath(configDir());
+}
+
+/**
+ * 写盘失败必须让用户**看见**。
+ *
+ * 这里最坏的情况是"设置看起来改成功了, 重启后全没了"——静默失败, 用户会一直以为
+ * 是自己操作错了。所以三路同时提示:
+ *   1. 系统对话框(最可靠, 不依赖任何窗口还开着)
+ *   2. 虫子头顶的气泡
+ *   3. 控制选项顶部的横幅(常驻, 直到某次写成功为止)
+ * 对话框只弹一次: 拖一格滑杆写一次盘, 每次都弹窗会把应用变成砖头。
+ */
+function reportConfigError(kind, err) {
+  const message = (err && err.message) ? err.message : String(err);
+  configError = { kind: kind, message: message, path: CONFIG_PATH };
+  console.error('[MiniPet] 配置' + (kind === 'read' ? '读取' : '写入') + '失败:', message);
+
+  if (kind !== 'write') return;
+
+  // loadConfig() 在模块顶层就执行了, 那一刻 win / panel 这些 let 还在 TDZ 里,
+  // 所以 ready 之前只记账, 等 whenReady 再补提示(见 app.whenReady 里的 writeErrorPending)。
+  if (!app.isReady()) { writeErrorPending = true; return; }
+
+  if (!writeErrorDialogShown) {
+    writeErrorDialogShown = true;
+    showConfigErrorDialog();
+  }
+  sendCmd('say', { text: '设置存不下来…', holdMs: 8000 });
+  syncPanel();
+}
+
+function showConfigErrorDialog() {
+  if (!configError) return;
+  const isRead = configError.kind === 'read';
+  dialog.showMessageBox({
+    type: 'error',
+    title: 'MiniPet 无法' + (isRead ? '读取' : '保存') + '设置',
+    message: isRead
+      ? '配置文件读不出来，这次是按默认设置启动的。'
+      : '设置改不进去，重启后会恢复成原来的样子。',
+    detail: '配置路径：' + configError.path + '\n错误：' + configError.message + '\n\n' +
+      '常见原因是这个目录没有写权限（安全软件拦截、磁盘只读等）。\n' +
+      (isRead
+        ? '继续改任何一项设置都会把这个文件覆盖掉，先确认一下里面是不是有你要保留的东西。'
+        : '可以先把路径里的权限放开，或者手动把设置写进这个文件，然后重启 MiniPet。'),
+    buttons: ['知道了', '打开配置文件夹'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  }).then((r) => {
+    if (r.response === 1) openConfigFolder();
+  }).catch(() => { /* 弹窗本身失败就算了, 横幅还在 */ });
+}
+
+/** 低层写盘。成功返回 true; 失败会把错误记下来并提示用户。 */
+function writeConfig(obj) {
+  try {
+    fs.mkdirSync(configDir(), { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(obj, null, 2), 'utf8');
+    if (configError && configError.kind === 'write') {
+      // 之前写不进去, 现在好了 —— 把横幅撤掉
+      configError = null;
+      writeErrorDialogShown = false;
+      syncPanel();
+    }
+    return true;
+  } catch (err) {
+    reportConfigError('write', err);
+    return false;
+  }
+}
+
 function loadConfig() {
-  const cfg = Object.assign({}, DEFAULT_CONFIG);
+  const loaded = Object.assign({}, DEFAULT_CONFIG);
+  migrateLegacyConfig();
   try {
     if (fs.existsSync(CONFIG_PATH)) {
-      Object.assign(cfg, JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
+      Object.assign(loaded, JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
     } else {
-      fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
+      // 第一次跑: 立刻落一份默认配置, 这样右键菜单里的"打开配置文件"能直接打开它
+      writeConfig(loaded);
     }
   } catch (err) {
-    console.error('读取 config.json 失败, 使用默认配置:', err.message);
+    // 读失败(文件坏了 / 没权限)不致命, 用默认值继续跑, 但要留痕
+    reportConfigError('read', err);
   }
-  return cfg;
+  return loaded;
 }
 
 function saveConfig() {
-  try {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
-  } catch (err) {
-    console.error('写入 config.json 失败:', err.message);
-  }
+  writeConfig(cfg);
 }
 
 let cfg = loadConfig();
@@ -175,6 +315,10 @@ let taskWin = null;
 let panelClosedAt = 0;   // 面板关闭时刻, 用来区分"用户点了任务栏"和"焦点被动甩过来"
 let paused = false;
 let meta = { frameWidth: 480, frameHeight: 211, columns: 6, rows: 5, frameCount: 30, fps: 30 };
+
+// 调试开关: 带 MINIPET_DEBUG=1 启动时, 渲染进程的内部状态会打到 stdout,
+// 并且主进程会把渲染进程的 console 转发出来。tools/probe_aware.py 靠它取证。
+const DEBUG = !!process.env.MINIPET_DEBUG;
 
 // ---------------------------------------------------------------- 工具
 
@@ -209,13 +353,13 @@ function flushCmds() {
 
 function sendEnv() {
   if (!win || win.isDestroyed()) return;
-  win.webContents.send('pet:env', Object.assign({ meta }, cfg));
+  win.webContents.send('pet:env', Object.assign({ meta: Object.assign({ debug: DEBUG }, meta) }, cfg));
   flushCmds();
 }
 
 function syncPanel() {
   if (!panel || panel.isDestroyed()) return;
-  panel.webContents.send('panel:sync', { cfg, meta, paused });
+  panel.webContents.send('panel:sync', { cfg, meta, paused, configPath: CONFIG_PATH, configError });
 }
 
 // ---------------------------------------------------------------- 配置写入
@@ -227,9 +371,13 @@ const RANGE = {
   opacity: [0.2, 1],
   shadowBlur: [0, 40],
   idleMin: [0, 20],
-  idleMax: [0, 30]
+  idleMax: [0, 30],
+  chattyEvery: [1, 60],
+  sitWarnMin: [10, 240],
+  focusWork: [5, 120],
+  focusBreak: [1, 30]
 };
-const BOOLEANS = ['wander', 'shadow', 'alwaysOnTop', 'clickThrough', 'autoStart'];
+const BOOLEANS = ['wander', 'shadow', 'alwaysOnTop', 'clickThrough', 'autoStart', 'chatty', 'aware', 'sitWarn'];
 
 /**
  * 开机自启动。走 Electron 官方的 setLoginItemSettings —— Windows 上它写的
@@ -292,12 +440,76 @@ function fireRemind() {
 function startRemindTimer() {
   if (remindTimer) clearInterval(remindTimer);
   remindTimer = setInterval(() => {
+    // 专注和提醒共用一个 1 秒的节拍, 没必要再开一个定时器
+    focusTick();
     if (!cfg.remindAt) return;
     if (Date.now() >= cfg.remindAt) { fireRemind(); return; }
     // 不再每秒重建菜单: 菜单标签是绝对触发时刻, 打开后本来也不需要动;
     // 每秒 setContextMenu 纯属浪费, 菜单开着的时候重建还可能捣乱。
     // 状态变化(设置/取消/触发)各自都会调 refreshTray, 菜单不会过期。
   }, 1000);
+}
+
+// ---------------------------------------------------------------- 久坐提醒
+
+/**
+ * powerMonitor.getSystemIdleTime() 给的是"系统空闲了多少秒"—— 统计的是**全局**
+ * 键鼠输入, 不管用户正在用哪个应用, 也不需要任何权限。
+ *
+ * 它比定时提醒聪明的地方就在这儿: 定时提醒只知道"时间到了", 这个知道你其实
+ * 一直没起身。15 秒查一次足够, 再密没有意义。
+ *
+ * 提醒过一次就置 sitArmed=false, 直到用户真的动过(idle 掉回 60 秒内)才重新武装 ——
+ * 否则人不在电脑前, 虫子会每 15 秒喊一次。
+ */
+let sitTimer = null;
+let sitArmed = true;
+const SIT_POLL_MS = 15000;
+
+function startSitWatch() {
+  if (sitTimer) clearInterval(sitTimer);
+  sitTimer = setInterval(() => {
+    if (!cfg.sitWarn) { sitArmed = true; return; }
+    let idle = 0;
+    try {
+      idle = powerMonitor.getSystemIdleTime();
+    } catch (err) {
+      return;                                    // 拿不到就算了, 别让异常打断定时器
+    }
+    if (idle < 60) { sitArmed = true; return; }
+    const need = Math.max(10, Number(cfg.sitWarnMin) || 90) * 60;
+    if (idle < need || !sitArmed) return;
+    sitArmed = false;
+    if (DEBUG) console.log('t=' + Date.now() + ' sit fire idle=' + idle + 's');
+    sendCmd('say', { text: Math.round(idle / 60) + ' 分钟没动了', holdMs: 9000 });
+  }, SIT_POLL_MS);
+}
+
+// ---------------------------------------------------------------- 专注模式
+
+/**
+ * 番茄钟。状态全落在 config 里(focusPhase + focusUntil 绝对时刻), 而不是内存里
+ * 的倒计时 —— 中途重启, 剩下的时间照样对得上, 跟定时提醒是一个道理。
+ *
+ * 渲染进程读这两个字段自己决定行为: 工作阶段不漫步、不说话(见 pet.js 的 isFocusWork)。
+ * 主进程只管推进阶段和喊话。
+ */
+function isFocusOn() {
+  return !!(cfg.focusUntil && cfg.focusUntil > Date.now());
+}
+
+function focusTick() {
+  if (!cfg.focusUntil) return;
+  if (Date.now() < cfg.focusUntil) return;
+
+  if (cfg.focusPhase === 'work') {
+    const brk = Math.max(1, Number(cfg.focusBreak) || 5);
+    applyConfig({ focusPhase: 'break', focusUntil: Date.now() + brk * 60000 }, 'system');
+    sendCmd('say', { text: '休息 ' + brk + ' 分钟吧', holdMs: 9000 });
+  } else {
+    applyConfig({ focusPhase: null, focusUntil: null }, 'system');
+    sendCmd('say', { text: '回来继续吧', holdMs: 6000 });
+  }
 }
 
 function clampCfg(cfgObj) {
@@ -307,6 +519,36 @@ function clampCfg(cfgObj) {
     cfgObj[k] = Math.min(RANGE[k][1], Math.max(RANGE[k][0], n));
   }
   if (cfgObj.idleMax < cfgObj.idleMin) cfgObj.idleMax = cfgObj.idleMin;
+}
+
+/**
+ * 常用语清洗。
+ *
+ * 用户是在控制台里一句句加的, 但 config.json 是纯文本文件, 谁都能手改 —— 数组里
+ * 混进数字、空串、一句三百字的长文, 都得在**入口**挡掉。渲染进程那边气泡是单行
+ * 文本, 长句会被逐字砍成「今天过得怎…」, 超长到离谱还会把测量逻辑拖慢。
+ * 顺便去重: 同一句存两遍, 抽中的概率就翻倍, 而且看起来像 bug。
+ */
+const CHAT_LINE_MAX = 50;   // 最多存多少条
+const CHAT_LINE_LEN = 24;   // 单条最长多少个字
+
+function sanitizeLines(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (const raw of v) {
+    if (typeof raw !== 'string') continue;
+    const s = raw.replace(/\s+/g, ' ').trim().slice(0, CHAT_LINE_LEN);
+    if (!s || out.indexOf(s) >= 0) continue;
+    out.push(s);
+    if (out.length >= CHAT_LINE_MAX) break;
+  }
+  return out;
+}
+
+function sameLines(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 /**
@@ -324,9 +566,19 @@ function applyConfig(patch, source) {
   };
 
   let touched = false;
+  let addedLine = '';
   for (const k of Object.keys(patch)) {
     if (!(k in DEFAULT_CONFIG)) continue;         // 白名单, 防止写入奇怪的东西
     if (k === 'disableGpu' || k === 'focusable') continue;  // 这两个要重启才生效
+    if (k === 'chatLines') {
+      const next = sanitizeLines(patch.chatLines);
+      if (sameLines(cfg.chatLines, next)) continue;
+      // 记下这次新加的那句, 待会儿让它当场念一遍
+      for (const s of next) if (cfg.chatLines.indexOf(s) < 0) addedLine = s;
+      cfg.chatLines = next;
+      touched = true;
+      continue;
+    }
     const v = BOOLEANS.includes(k) ? !!patch[k] : patch[k];
     if (cfg[k] === v) continue;
     cfg[k] = v;
@@ -357,14 +609,35 @@ function applyConfig(patch, source) {
 
   saveConfig();
   sendEnv();
+  // 新加的常用语当场念一遍。不这么做的话, 用户加完得等下一次闲聊(默认最长半小时)
+  // 才知道有没有生效 —— 中间这段时间足够让人怀疑是不是没存上。
+  if (addedLine) sendCmd('say', { text: addedLine, holdMs: 3000 });
   refreshTray();
   if (source !== 'panel') syncPanel();
 }
 
 function runAction(action) {
   switch (action) {
+    case 'openConfigFolder':
+      openConfigFolder();
+      break;
     case 'recenter':
       sendCmd('recenter');
+      break;
+    case 'chatNow':
+      // 台词库和选句逻辑都在渲染进程里(那边才知道现在几点、上一句说了什么),
+      // 主进程只负责说"现在说一句"
+      sendCmd('chat-now');
+      break;
+    case 'focusStart': {
+      const mins = Math.max(5, Number(cfg.focusWork) || 25);
+      applyConfig({ focusPhase: 'work', focusUntil: Date.now() + mins * 60000 }, 'system');
+      sendCmd('say', { text: '专注 ' + mins + ' 分钟', holdMs: 4000 });
+      break;
+    }
+    case 'focusStop':
+      applyConfig({ focusPhase: null, focusUntil: null }, 'system');
+      sendCmd('say', { text: '好，不专注了', holdMs: 3000 });
       break;
     case 'togglePause':
       paused = !paused;
@@ -387,6 +660,8 @@ function runAction(action) {
       // 这两个要重启才生效, 恢复默认时不该被抹掉
       const keep = { disableGpu: cfg.disableGpu, focusable: cfg.focusable };
       Object.assign(cfg, DEFAULT_CONFIG, keep);
+      // DEFAULT_CONFIG.chatLines 是个共享的空数组, 拷贝一份, 免得以后哪儿就地 push 把它污染了
+      cfg.chatLines = [];
       // autoStart 默认 false, 得顺手把系统登录项也撤掉, 否则配置和系统对不上
       setAutoStart(cfg.autoStart === true);
       if (win && !win.isDestroyed()) {
@@ -502,6 +777,11 @@ function createWindow() {
   });
 
   win.webContents.on('did-finish-load', sendEnv);
+  if (DEBUG) {
+    win.webContents.on('console-message', (e) => {
+      if (e && e.message) console.log('[render]', e.message);
+    });
+  }
   win.on('closed', () => { win = null; });
 }
 
@@ -670,6 +950,31 @@ function buildMenuTemplate() {
     },
     { type: 'separator' },
     {
+      label: '互动模式（随机说点话）',
+      type: 'checkbox',
+      checked: cfg.chatty !== false,
+      click: (item) => applyConfig({ chatty: item.checked }, 'menu')
+    },
+    { label: '让它说一句', click: () => runAction('chatNow') },
+    // 专注只留一个入口: 没在专注时是"专注 N 分钟", 专注中变成"结束专注"。
+    // 两个都摆出来的话总有一个是灰的, 反而要先读一遍才知道当前什么状态。
+    isFocusOn()
+      ? { label: '结束专注', click: () => runAction('focusStop') }
+      : { label: '专注 ' + (cfg.focusWork || 25) + ' 分钟', click: () => runAction('focusStart') },
+    { type: 'separator' },
+    {
+      label: '对鼠标有反应',
+      type: 'checkbox',
+      checked: cfg.aware !== false,
+      click: (item) => applyConfig({ aware: item.checked }, 'menu')
+    },
+    {
+      label: '久坐提醒',
+      type: 'checkbox',
+      checked: cfg.sitWarn !== false,
+      click: (item) => applyConfig({ sitWarn: item.checked }, 'menu')
+    },
+    {
       label: '自动漫步',
       type: 'checkbox',
       checked: cfg.wander !== false,
@@ -696,7 +1001,8 @@ function buildMenuTemplate() {
     { type: 'separator' },
     { label: '叫它回到屏幕中间', click: () => runAction('recenter') },
     { label: win && win.isVisible() ? '隐藏它' : '显示它', click: () => runAction('toggleVisible') },
-    { label: '打开配置文件', click: () => shell.openPath(CONFIG_PATH) },
+    { label: '打开配置文件', click: openConfigFile },
+    { label: '打开配置文件夹', click: openConfigFolder },
     { type: 'separator' },
     { label: '退出', click: () => { app.isQuitting = true; app.quit(); } }
   ];
@@ -764,7 +1070,7 @@ function setupIpc() {
   ipcMain.on('pet:menu', popupMenu);
 
   // ---- 控制台 ----
-  ipcMain.handle('panel:init', () => ({ cfg, meta, paused }));
+  ipcMain.handle('panel:init', () => ({ cfg, meta, paused, configPath: CONFIG_PATH, configError }));
   ipcMain.on('panel:set', (_e, patch) => applyConfig(patch, 'panel'));
   ipcMain.on('panel:action', (_e, action) => runAction(action));
   ipcMain.on('panel:close', () => { if (panel && !panel.isDestroyed()) panel.close(); });
@@ -804,9 +1110,16 @@ if (!gotLock) {
     createTaskbarEntry();
     createTray();
     if (process.argv.includes('--panel')) openPanel();
+    // 配置是在 app ready 之前读的, 那会儿还没法弹窗, 这里补上
+    if (writeErrorPending) {
+      writeErrorPending = false;
+      writeErrorDialogShown = true;
+      showConfigErrorDialog();
+    }
     // 上次开着自启动退出的, 这次把系统登录项对齐一下, 防止有人手动清了注册表
     if (cfg.autoStart !== false) setAutoStart(true);
     startRemindTimer();
+    startSitWatch();
 
     screen.on('display-metrics-changed', fitToWorkArea);
     screen.on('display-added', fitToWorkArea);
@@ -817,5 +1130,6 @@ if (!gotLock) {
   app.on('before-quit', () => {
     app.isQuitting = true;
     if (remindTimer) clearInterval(remindTimer);
+    if (sitTimer) clearInterval(sitTimer);
   });
 }

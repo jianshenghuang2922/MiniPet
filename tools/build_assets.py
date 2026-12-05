@@ -5,6 +5,8 @@
 用法:
     python tools/build_assets.py [源视频路径] [输出目录]
 
+不传参数时用项目自带的 assets/source/蠕动.mp4, 输出到 assets/。
+
 抠图思路 (源素材是黑白线稿风格, 虫子 = 亮色身体 + 深色描边, 背景 = 密集手绘排线):
   1. 亮度阈值 + 形态学开运算 -> 滤掉背景细排线, 只留下虫子这块最大连通域。
   2. 形态学闭运算 + 外轮廓填充 -> 把描边内部的暗部 (眼睛、皱纹、阴影) 补回来。
@@ -22,7 +24,11 @@ import cv2
 import numpy as np
 
 # ---------------- 可调参数 ----------------
-SRC_VIDEO = r"D:\视频素材\蠕动.mp4"
+# 源视频放在项目里的 assets/source/ 下, 而不是某个绝对路径 —— 换台机器、
+# 换个用户名、或者别人 clone 下来, 都不用改代码就能重新生成精灵图。
+# 这里按脚本自身位置解析, 所以从任何工作目录调用都对。
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_VIDEO = os.path.join(ROOT, "assets", "source", "蠕动.mp4")
 
 LOOP_START = 0     # 循环起始帧
 LOOP_COUNT = 30    # 循环帧数 (视频运动周期正好 30 帧 @30fps = 1 秒)
@@ -85,11 +91,12 @@ def build_mask(bgr):
 
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else SRC_VIDEO
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+    out_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "assets")
 
     if not os.path.isfile(src):
-        sys.exit("找不到源视频: %s" % src)
+        sys.exit("找不到源视频: %s\n"
+                 "(默认素材应该放在 assets/source/蠕动.mp4, 也可以把别的视频"
+                 "丢进去然后作为第一个参数传进来)" % src)
 
     cap = cv2.VideoCapture(src)
     frames = []

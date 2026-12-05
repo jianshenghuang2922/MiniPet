@@ -96,6 +96,47 @@ html, body {
   color: var(--ink);
 }
 
+/* ---------------------------------------------------------- 配置出错横幅 */
+
+/* 设置存不下去的时候挂在最顶上。故意用红色系 —— 这是"你刚才改的东西会丢"
+ * 这种级别的坏消息, 不能长得跟下面的提示条一样温和。
+ * 常驻到某次写盘成功为止, 不自动消失, 也不给"忽略"按钮。
+ */
+.alert {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 14px;
+  background: #fdece6;
+  border-bottom: 1px solid #f0c9b8;
+  color: #8a3418;
+}
+
+.alert[hidden] { display: none; }
+
+.alert-badge {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: #c0442a;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.alert-text {
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  line-height: 1.45;
+  /* 路径很长, 允许折行, 别用省略号把关键信息吃掉 */
+  word-break: break-all;
+}
+
 /* ---------------------------------------------------------- 预览舞台 */
 
 .stage {
@@ -479,6 +520,12 @@ input[type=range].dim::-webkit-slider-thumb {
   margin-top: 12px;
 }
 
+/* 整行按钮后面紧跟的分组不吃 .field + .field 那条间距规则, 自己撑开一点 */
+.btn.block + .field,
+.btn.block + .switch {
+  margin-top: 14px;
+}
+
 /* ---------------------------------------------------------- 文本输入 */
 
 /* body 上是 user-select: none, 输入框得单独放开, 不然选不中字 */
@@ -500,4 +547,136 @@ input[type=range].dim::-webkit-slider-thumb {
 .text-input:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+/* ---------------------------------------------------------- 常用语 */
+
+.line-add {
+  display: flex;
+  gap: 6px;
+}
+
+.line-add .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* .btn 默认 flex:1 会跟输入框平分宽度, 这里只要它自己那么宽 */
+.btn.small {
+  flex: none;
+  padding: 7px 12px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+.btn:disabled,
+.btn:disabled:hover {
+  opacity: .45;
+  border-color: var(--line-2);
+  background: #fff;
+  cursor: default;
+  transform: none;
+}
+
+.line-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.line-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #faf8f3;
+}
+
+.line-item + .line-item { margin-top: 4px; }
+
+/* 台词是用户敲进去的, 得能选中复制, 所以单独放开 body 上的 user-select: none */
+.line-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.line-del {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.line-del:hover {
+  background: #f0e2d9;
+  color: #a8422a;
+}
+
+.line-empty {
+  padding: 5px 2px 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* 内置台词：默认折叠, 想看再看 —— 展开后有二十多条, 摊着会把下面的提醒区顶很远 */
+.line-builtin { margin-top: 9px; }
+
+.line-builtin summary {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.line-builtin summary::-webkit-details-marker { display: none; }
+.line-builtin summary::before { content: '▸ '; color: var(--muted); }
+.line-builtin[open] summary::before { content: '▾ '; }
+.line-builtin summary:hover { color: var(--ink); }
+
+.builtin-group { margin-top: 8px; }
+
+.builtin-title {
+  font-size: 10.5px;
+  letter-spacing: .5px;
+  color: var(--muted);
+}
+
+.builtin-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.builtin-chip {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #f5f2ea;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.4;
 }

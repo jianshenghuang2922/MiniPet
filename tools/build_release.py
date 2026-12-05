@@ -21,6 +21,14 @@ NAME = 'MiniPet'
 APP_FILES = ['main.js', 'preload.js', 'renderer', 'assets', 'package.json', 'README.md', 'LICENSE']
 
 
+def _skip_source_only(dir_path, names):
+    """assets/source/ 里放的是原始视频, 只有 tools/build_assets.py 重新生成精灵图时
+    才用得到, 运行时一个字节都不读 —— 别塞进发布包, 白白把 zip 撑大 6MB。"""
+    if os.path.basename(dir_path) == 'assets':
+        return [n for n in names if n == 'source']
+    return []
+
+
 def main():
     pkg = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))
     version = pkg['version']
@@ -62,7 +70,7 @@ def main():
             continue
         dst = res_app / item
         if src.is_dir():
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, ignore=_skip_source_only)
         else:
             shutil.copy2(src, dst)
     # Electron 自带的示例应用, 留着会干扰
