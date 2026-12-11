@@ -223,6 +223,54 @@
         <button class="btn block" id="btn-remind-start">开始计时</button>
       </section>
 
+      <section class="group">
+        <h2 class="group-title">系统关怀</h2>
+        <p class="hint clean-intro">先扫描再勾选。清理只碰临时文件和缓存，回收站默认不勾；结束进程前先存好文档。</p>
+
+        <div class="clean-card">
+          <div class="field-head">
+            <label>后台垃圾</label>
+            <output id="o-junk">未扫描</output>
+          </div>
+          <ul class="clean-list" id="junk-list"></ul>
+          <div class="clean-actions">
+            <button class="btn small" id="btn-junk-scan">扫描垃圾</button>
+            <button class="btn small primary" id="btn-junk-clean" disabled>清理选中</button>
+          </div>
+          <p class="clean-result" id="junk-result" hidden></p>
+        </div>
+
+        <div class="clean-card">
+          <div class="field-head">
+            <label>后台进程</label>
+            <output id="o-proc">未扫描</output>
+          </div>
+          <ul class="clean-list" id="proc-list"></ul>
+          <div class="clean-actions">
+            <button class="btn small" id="btn-proc-scan">扫描进程</button>
+            <button class="btn small primary" id="btn-proc-kill" disabled>结束选中</button>
+          </div>
+          <p class="clean-result" id="proc-result" hidden></p>
+          <p class="hint">系统进程、有窗口的应用、刚启动的程序不会列出来。结束不会保存应用内数据。</p>
+        </div>
+
+        <div class="clean-card">
+          <div class="field-head">
+            <label>开机启动项</label>
+            <output id="o-startup">未扫描</output>
+          </div>
+          <ul class="clean-list" id="startup-list"></ul>
+          <div class="clean-actions">
+            <button class="btn small" id="btn-startup-scan">扫描启动项</button>
+            <button class="btn small" id="btn-startup-off" disabled>禁用选中</button>
+            <button class="btn small" id="btn-startup-on" disabled>启用选中</button>
+            <button class="btn small" id="btn-startup-restore" disabled>恢复选中</button>
+          </div>
+          <p class="clean-result" id="startup-result" hidden></p>
+          <p class="hint">只改 Windows 的启动开关，不删原来的命令；改过的项可以一键恢复。</p>
+        </div>
+      </section>
+
     </div>
 
     <footer class="footer">

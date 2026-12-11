@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NAME = 'MiniPet'
 
 # 打进 resources/app 的东西 (启动器 tools/ 不需要, main.js 只在注释里提到它)
-APP_FILES = ['main.js', 'preload.js', 'renderer', 'assets', 'package.json', 'README.md', 'LICENSE']
+APP_FILES = ['main.js', 'preload.js', 'system-tools.js', 'renderer', 'assets', 'package.json', 'README.md', 'LICENSE']
 
 
 def _skip_source_only(dir_path, names):

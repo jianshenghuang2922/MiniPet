@@ -15,7 +15,7 @@ const ctx = canvas.getContext('2d');
 const stage = $('stage');
 const video = $('bgvideo');
 
-let state = { cfg: null, meta: null, paused: false, configPath: '', configError: null };
+let state = { cfg: null, meta: null, paused: false, configError: null };
 let sheet = null;
 let ready = false;
 let dpr = 1;
@@ -24,7 +24,23 @@ let dpr = 1;
 const walk = { x: 0, dir: 1, flip: false, clockStart: 0 };
 
 const ASPECT_FALLBACK = 480 / 211;
-const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+/**
+ * 滑杆清单。bindAll() 绑事件和 applyState() 回填共用这一份，
+ * 别再各写一遍 id / 配置键 / 格式化函数 —— 以前两边对不上过一次。
+ * 发呆的两个滑杆共用一个输出框，最终文本由 refreshIdleOut() 合成。
+ */
+const RANGE_FIELDS = [
+  { id: 's-size', out: 'o-size', key: 'petWidth', fmt: (v) => Math.round(v) + ' px' },
+  { id: 's-opacity', out: 'o-opacity', key: 'opacity', fmt: (v) => Math.round(v * 100) + '%' },
+  { id: 's-shadow', out: 'o-shadow', key: 'shadowBlur', fmt: (v) => Math.round(v) },
+  { id: 's-speed', out: 'o-speed', key: 'speed', fmt: (v) => Math.round(v) + ' px/s' },
+  { id: 's-idlemin', out: 'o-idle', key: 'idleMin', fmt: (v) => v.toFixed(1) },
+  { id: 's-idlemax', out: 'o-idle', key: 'idleMax', fmt: (v) => v.toFixed(1) },
+  { id: 's-chatty', out: 'o-chatty', key: 'chattyEvery', fmt: (v) => Math.round(v) + ' 分钟' },
+  { id: 's-focus', out: 'o-focus', key: 'focusWork', fmt: (v) => Math.round(v) + ' 分钟' },
+  { id: 's-sitwarn', out: 'o-sitwarn', key: 'sitWarnMin', fmt: (v) => Math.round(v) + ' 分钟' }
+];
 
 // ---------------------------------------------------------------- 启动
 
@@ -63,7 +79,7 @@ function setPct(el) {
  * @param {string} key       config 键名
  * @param {Function} format  值 -> 显示文本
  */
-function bindRange(id, outId, key, format, after) {
+function bindRange(id, outId, key, format) {
   const el = $(id);
   const out = $(outId);
 
@@ -90,12 +106,7 @@ function bindRange(id, outId, key, format, after) {
     refreshIdleOut();
     syncChips();
     window.petAPI.panelSet(patch);
-    if (after) after(v);
   });
-
-  el.__format = format;
-  el.__out = out;
-  return el;
 }
 
 function bindToggle(id, key) {
@@ -106,9 +117,6 @@ function bindToggle(id, key) {
   });
   return el;
 }
-
-const SIZE_PRESETS = [90, 150, 220, 320, 440];
-const SPEED_PRESETS = [22, 55, 110, 220];
 
 function syncChips() {
   document.querySelectorAll('.chip').forEach((chip) => {
@@ -126,15 +134,7 @@ function refreshIdleOut() {
 }
 
 function bindAll() {
-  bindRange('s-size', 'o-size', 'petWidth', (v) => Math.round(v) + ' px');
-  bindRange('s-opacity', 'o-opacity', 'opacity', (v) => Math.round(v * 100) + '%');
-  bindRange('s-shadow', 'o-shadow', 'shadowBlur', (v) => Math.round(v));
-  bindRange('s-speed', 'o-speed', 'speed', (v) => Math.round(v) + ' px/s');
-  bindRange('s-idlemin', 'o-idle', 'idleMin', (v) => v.toFixed(1));
-  bindRange('s-idlemax', 'o-idle', 'idleMax', (v) => v.toFixed(1));
-  bindRange('s-chatty', 'o-chatty', 'chattyEvery', (v) => Math.round(v) + ' 分钟');
-  bindRange('s-focus', 'o-focus', 'focusWork', (v) => Math.round(v) + ' 分钟');
-  bindRange('s-sitwarn', 'o-sitwarn', 'sitWarnMin', (v) => Math.round(v) + ' 分钟');
+  for (const f of RANGE_FIELDS) bindRange(f.id, f.out, f.key, f.fmt);
 
   bindToggle('c-shadow', 'shadow');
   bindToggle('c-wander', 'wander');
@@ -196,6 +196,7 @@ function bindAll() {
   });
 
   bindReminder();
+  bindCleaner();
 
   window.addEventListener('resize', resizeCanvas);
 }
@@ -299,6 +300,293 @@ function bindReminder() {
   });
 
   setInterval(tickRemind, 1000);
+}
+
+// ---------------------------------------------------------------- 系统关怀
+
+const cleaner = { junk: [], processes: [], startup: [] };
+const armTimers = new WeakMap();
+
+function formatBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return Math.round(n) + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+function setCleanResult(id, text, isError) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+  el.classList.toggle('error', !!isError);
+}
+
+/** 破坏性操作要点两下：第一下只是把它变成"再点一次确认"，4 秒后自动取消 */
+function armButton(btn, onConfirm) {
+  if (armTimers.has(btn)) {
+    clearTimeout(armTimers.get(btn));
+    armTimers.delete(btn);
+    btn.textContent = btn.dataset.normal || btn.textContent;
+    onConfirm();
+    return;
+  }
+  btn.dataset.normal = btn.textContent;
+  btn.textContent = '再点一次确认';
+  const timer = setTimeout(() => {
+    armTimers.delete(btn);
+    btn.textContent = btn.dataset.normal || '确认';
+  }, 4000);
+  armTimers.set(btn, timer);
+}
+
+function checkedIds(listId) {
+  return Array.from(document.querySelectorAll('#' + listId + ' input[type=checkbox]:checked'))
+    .map((el) => el.dataset.id)
+    .filter(Boolean);
+}
+
+function emptyItem(text) {
+  const li = document.createElement('li');
+  li.className = 'clean-empty';
+  li.textContent = text;
+  return li;
+}
+
+function addTag(parent, text, warn) {
+  const tag = document.createElement('span');
+  tag.className = 'clean-tag' + (warn ? ' warn' : '');
+  tag.textContent = text;
+  parent.appendChild(tag);
+}
+
+/** 三个清理列表共用的骨架：li > [checkbox, span.clean-main > (name, meta)] */
+function renderCheckList(listId, items, emptyText, fill) {
+  const list = $(listId);
+  list.textContent = '';
+  if (!items.length) {
+    list.appendChild(emptyItem(emptyText));
+    return;
+  }
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.className = 'clean-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    const main = document.createElement('span');
+    main.className = 'clean-main';
+    const name = document.createElement('span');
+    name.className = 'clean-name';
+    const meta = document.createElement('span');
+    meta.className = 'clean-meta';
+    fill(item, { li, cb, name, meta });
+    main.appendChild(name);
+    main.appendChild(meta);
+    li.appendChild(cb);
+    li.appendChild(main);
+    list.appendChild(li);
+  }
+}
+
+function renderJunk(categories) {
+  cleaner.junk = categories || [];
+  renderCheckList('junk-list', cleaner.junk, '没有可清理的项目。', (c, { cb, name, meta }) => {
+    cb.checked = !!c.defaultChecked;
+    cb.dataset.id = c.id;
+    name.textContent = c.label;
+    if (c.warning) addTag(name, '不可恢复', true);
+    if (c.truncated) addTag(name, '仅统计前 3 万项');
+    meta.textContent = c.files + ' 个文件 · ' + formatBytes(c.bytes) + ' · ' + c.note;
+  });
+  $('o-junk').textContent = cleaner.junk.length ? '已扫描' : '无结果';
+  $('btn-junk-clean').disabled = !cleaner.junk.length;
+}
+
+function renderProcesses(items) {
+  cleaner.processes = items || [];
+  renderCheckList('proc-list', cleaner.processes, '没有可安全结束的后台进程。', (p, { li, cb, name, meta }) => {
+    cb.checked = !!p.recommend;
+    cb.dataset.id = String(p.pid);
+    name.textContent = p.name;
+    if (p.recommend) addTag(name, '建议结束');
+    meta.textContent = 'PID ' + p.pid + ' · ' + p.mem + ' MB · 运行 ' + p.ageMin +
+      ' 分钟 · ' + p.path + (p.user ? ' · ' + p.user : '');
+    li.title = p.cmd || p.path;
+  });
+  $('o-proc').textContent = cleaner.processes.length ? cleaner.processes.length + ' 个可选' : '无结果';
+  $('btn-proc-kill').disabled = !cleaner.processes.length;
+}
+
+function refreshStartupButtons() {
+  const n = checkedIds('startup-list').length;
+  $('btn-startup-off').disabled = n === 0;
+  $('btn-startup-on').disabled = n === 0;
+  const backups = (state.cfg && state.cfg.startupBackups) || {};
+  const canRestore = checkedIds('startup-list').some((id) => Object.prototype.hasOwnProperty.call(backups, id));
+  $('btn-startup-restore').disabled = !canRestore;
+}
+
+function renderStartup(items) {
+  cleaner.startup = items || [];
+  const backups = (state.cfg && state.cfg.startupBackups) || {};
+  renderCheckList('startup-list', cleaner.startup, '没读到开机启动项。', (item, { li, cb, name, meta }) => {
+    cb.disabled = !item.editable;
+    cb.dataset.id = item.id;
+    cb.addEventListener('change', refreshStartupButtons);
+    name.textContent = item.name;
+    addTag(name, item.enabled ? '已启用' : '已禁用', !item.enabled);
+    if (Object.prototype.hasOwnProperty.call(backups, item.id)) addTag(name, '可恢复');
+    if (!item.editable) addTag(name, item.note || '只读', true);
+    meta.textContent = item.command;
+    li.title = item.command;
+  });
+  $('o-startup').textContent = cleaner.startup.length ? cleaner.startup.length + ' 项' : '无结果';
+  refreshStartupButtons();
+}
+
+/**
+ * 三个扫描按钮的差别只有：调哪个接口、结果挂在哪个字段、怎么渲染、怎么总结。
+ * 把共同流程（忙态、失败提示、异常兜底）收在一处，避免三份几乎一样的 try/finally。
+ */
+const SCAN_KINDS = {
+  junk: {
+    btn: 'btn-junk-scan', label: '扫描垃圾', result: 'junk-result', key: 'categories',
+    api: () => window.petAPI.sysScanJunk(), render: renderJunk,
+    summary: (r) => {
+      let files = 0;
+      let bytes = 0;
+      for (const c of r.categories) { files += c.files || 0; bytes += c.bytes || 0; }
+      return '扫到 ' + files + ' 个过期文件，约 ' + formatBytes(bytes) + '。回收站需要单独勾选。';
+    }
+  },
+  processes: {
+    btn: 'btn-proc-scan', label: '扫描进程', result: 'proc-result', key: 'processes',
+    api: () => window.petAPI.sysScanProcesses(), render: renderProcesses,
+    summary: (r) => '检查了 ' + r.scanned + ' 个进程，' + r.processes.length +
+      ' 个可以安全结束（默认只勾更新助手）。'
+  },
+  startup: {
+    btn: 'btn-startup-scan', label: '扫描启动项', result: 'startup-result', key: 'items',
+    api: () => window.petAPI.sysScanStartup(), render: renderStartup,
+    summary: (r) => '读到 ' + r.items.length + ' 项；系统级和 MiniPet 自己的项目不能在这儿改。'
+  }
+};
+
+async function doScan(kind, silent) {
+  const k = SCAN_KINDS[kind];
+  const btn = $(k.btn);
+  btn.disabled = true;
+  btn.textContent = '扫描中…';
+  if (!silent) setCleanResult(k.result, '');
+  try {
+    const r = await k.api();
+    if (!r.ok) {
+      k.render([]);
+      setCleanResult(k.result, r.error || '扫描失败', true);
+      return;
+    }
+    k.render(r[k.key]);
+    if (!silent) setCleanResult(k.result, k.summary(r));
+  } catch (e) {
+    setCleanResult(k.result, String(e && e.message || e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = k.label;
+  }
+}
+
+const doScanJunk = (silent) => doScan('junk', silent);
+const doScanProcesses = (silent) => doScan('processes', silent);
+const doScanStartup = (silent) => doScan('startup', silent);
+
+/** 四个破坏性按钮共用的忙态 / 报错 / 恢复按钮文字流程 */
+async function runCleanAction(btnId, defaultLabel, busyLabel, resultId, failText, apiCall, onSuccess) {
+  const btn = $(btnId);
+  const normal = btn.dataset.normal || defaultLabel;
+  btn.disabled = true;
+  btn.textContent = busyLabel;
+  try {
+    const r = await apiCall();
+    if (!r.ok) { setCleanResult(resultId, r.error || failText, true); return; }
+    await onSuccess(r);
+  } catch (e) {
+    setCleanResult(resultId, String(e && e.message || e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = normal;
+  }
+}
+
+function doCleanJunk() {
+  const ids = checkedIds('junk-list');
+  if (!ids.length) return;
+  return runCleanAction('btn-junk-clean', '清理选中', '清理中…', 'junk-result', '清理失败',
+    () => window.petAPI.sysCleanJunk(ids), async (r) => {
+      let deleted = 0;
+      let failed = 0;
+      let freed = 0;
+      const errors = [];
+      for (const one of r.results || []) {
+        deleted += one.deleted || 0;
+        failed += one.failed || 0;
+        freed += one.freed || 0;
+        if (!one.ok) errors.push(one.error || one.id + ' 清理失败');
+      }
+      setCleanResult('junk-result', '删掉 ' + deleted + ' 个文件，腾出 ' + formatBytes(freed) +
+        (failed ? '；' + failed + ' 个被占用已跳过' : '') + '。' +
+        (errors.length ? ' ' + errors.join('；') : ''), errors.length > 0);
+      await doScanJunk(true);
+    });
+}
+
+function doKillProcesses() {
+  const pids = checkedIds('proc-list').map(Number).filter((n) => n > 0);
+  if (!pids.length) return;
+  return runCleanAction('btn-proc-kill', '结束选中', '结束中…', 'proc-result', '结束失败',
+    () => window.petAPI.sysKillProcesses(pids), async (r) => {
+      let failed = 0;
+      for (const one of r.results || []) if (!one.ok) failed++;
+      setCleanResult('proc-result', '结束了 ' + r.killed + ' 个进程' +
+        (failed ? '，' + failed + ' 个失败（可能已退出或需要管理员权限）' : '') + '。');
+      await doScanProcesses(true);
+    });
+}
+
+function doStartupAction(enable) {
+  const ids = checkedIds('startup-list');
+  if (!ids.length) return;
+  return runCleanAction(
+    enable ? 'btn-startup-on' : 'btn-startup-off',
+    enable ? '启用选中' : '禁用选中', '处理中…', 'startup-result', '修改失败',
+    () => window.petAPI.sysSetStartup(ids.map((id) => ({ id, enable }))),
+    async (r) => {
+      setCleanResult('startup-result', '已' + (enable ? '启用' : '禁用') + ' ' + (r.changed || 0) +
+        ' 项，原设置已备份，随时可以恢复。');
+      await doScanStartup(true);
+    });
+}
+
+function doRestoreStartup() {
+  const ids = checkedIds('startup-list');
+  if (!ids.length) return;
+  return runCleanAction('btn-startup-restore', '恢复选中', '恢复中…', 'startup-result', '恢复失败',
+    () => window.petAPI.sysRestoreStartup(ids), async (r) => {
+      setCleanResult('startup-result', '恢复了 ' + (r.changed || 0) + ' 项。');
+      await doScanStartup(true);
+    });
+}
+
+function bindCleaner() {
+  $('btn-junk-scan').addEventListener('click', () => doScanJunk(false));
+  $('btn-proc-scan').addEventListener('click', () => doScanProcesses(false));
+  $('btn-startup-scan').addEventListener('click', () => doScanStartup(false));
+
+  $('btn-junk-clean').addEventListener('click', () => armButton($('btn-junk-clean'), doCleanJunk));
+  $('btn-proc-kill').addEventListener('click', () => armButton($('btn-proc-kill'), doKillProcesses));
+  $('btn-startup-off').addEventListener('click', () => armButton($('btn-startup-off'), () => doStartupAction(false)));
+  $('btn-startup-on').addEventListener('click', () => armButton($('btn-startup-on'), () => doStartupAction(true)));
+  $('btn-startup-restore').addEventListener('click', () => armButton($('btn-startup-restore'), doRestoreStartup));
 }
 
 // ---------------------------------------------------------------- 互动：常用语
@@ -417,25 +705,13 @@ function applyState(s) {
   state = s;
   const cfg = s.cfg;
 
-  const pairs = [
-    ['s-size', 'o-size', 'petWidth', (v) => Math.round(v) + ' px'],
-    ['s-opacity', 'o-opacity', 'opacity', (v) => Math.round(v * 100) + '%'],
-    ['s-shadow', 'o-shadow', 'shadowBlur', (v) => Math.round(v)],
-    ['s-speed', 'o-speed', 'speed', (v) => Math.round(v) + ' px/s'],
-    ['s-idlemin', null, 'idleMin', (v) => v.toFixed(1)],
-    ['s-idlemax', null, 'idleMax', (v) => v.toFixed(1)],
-    ['s-chatty', 'o-chatty', 'chattyEvery', (v) => Math.round(v) + ' 分钟'],
-    ['s-focus', 'o-focus', 'focusWork', (v) => Math.round(v) + ' 分钟'],
-    ['s-sitwarn', 'o-sitwarn', 'sitWarnMin', (v) => Math.round(v) + ' 分钟']
-  ];
-
-  for (const [id, outId, key, fmt] of pairs) {
-    const el = $(id);
-    el.value = cfg[key];
+  for (const f of RANGE_FIELDS) {
+    const el = $(f.id);
+    el.value = cfg[f.key];
     setPct(el);
-    if (outId) $(outId).textContent = fmt(cfg[key]);
+    $(f.out).textContent = f.fmt(cfg[f.key]);
   }
-  refreshIdleOut();
+  refreshIdleOut();   // 两个发呆滑杆共用一个输出框，这里覆盖成 "a ~ b 秒"
 
   $('c-shadow').checked = cfg.shadow !== false;
   $('c-wander').checked = cfg.wander !== false;

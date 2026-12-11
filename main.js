@@ -20,9 +20,30 @@ const { app, BrowserWindow, ipcMain, Menu, Tray, screen, nativeImage, shell, dia
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const systemTools = require('./system-tools');
 
 const ROOT = __dirname;                                    // 应用代码目录 (打包后 = resources/app)
 const META_PATH = path.join(ROOT, 'assets', 'pet.json');
+
+/**
+ * 启动自同步：exe 旁边如果有源码目录，就把最新代码同步进 resources/app。
+ * 有变化就重启一次让新代码生效；发布版 zip 里没有源码，自动跳过。
+ * 用 MINIPET_NO_SYNC=1 可以临时关掉，排查同步本身引起的问题。
+ */
+if (process.env.MINIPET_NO_SYNC !== '1') {
+  try {
+    const sync = systemTools.syncPackagedApp();
+    if (sync.ok && sync.changed > 0) {
+      console.log('[MiniPet] 源码有更新，已同步 ' + sync.changed + ' 项，重启以生效');
+      app.relaunch();
+      app.exit(0);
+    } else if (sync.errors && sync.errors.length) {
+      console.error('[MiniPet] 自动同步出错：' + sync.errors.join('；'));
+    }
+  } catch (err) {
+    console.error('[MiniPet] 自动同步失败，继续使用当前版本：' + err.message);
+  }
+}
 
 /**
  * 配置文件必须落在"用户数据目录", 不能落在应用目录。
@@ -65,6 +86,9 @@ const DEFAULT_CONFIG = {
   focusBreak: 5,        // 专注之间的休息时长
   focusPhase: null,     // 'work' | 'break' | null
   focusUntil: null,     // 当前阶段结束时刻 (epoch ms)
+  // 开机启动项被改过时的原始值: id -> base64 字节串, null 表示原本没有开关值。
+  // 留在配置里是为了"恢复"能跨重启用, 清掉它就真没法还原了。
+  startupBackups: {},
   // 显卡驱动有问题 / Chromium 沙箱起不来时可以打开, 强制走软件渲染
   disableGpu: false
 };
@@ -86,7 +110,7 @@ const alreadyFellBack = process.argv.includes(NOSANDBOX_FLAG);
 let crashing = false;
 
 // 定时提醒预设。第一个是 10 秒 —— 用户要的快速档, 点完就能盯着看气泡,
-// 不用等 5 分钟。菜单和控制选项共用同一份清单。
+// 不用等 5 分钟。控制选项里的 chips 是同一组值写在 HTML 上, 改这里记得同步。
 const REMIND_PRESETS = [
   { label: '10 秒后', ms: 10 * 1000 },
   { label: '5 分钟后', ms: 5 * 60000 },
@@ -359,7 +383,7 @@ function sendEnv() {
 
 function syncPanel() {
   if (!panel || panel.isDestroyed()) return;
-  panel.webContents.send('panel:sync', { cfg, meta, paused, configPath: CONFIG_PATH, configError });
+  panel.webContents.send('panel:sync', { cfg, meta, paused, configError });
 }
 
 // ---------------------------------------------------------------- 配置写入
@@ -616,10 +640,56 @@ function applyConfig(patch, source) {
   if (source !== 'panel') syncPanel();
 }
 
+/**
+ * 右键菜单 / 托盘菜单里的一键清理：不弹面板、不问第二下，点了就干。
+ * 只碰最保守的那一份 —— 白名单里过期的临时文件和缓存 + 工具自己标了
+ * recommend 的更新助手。回收站、用户勾选过的其他进程，一律不碰。
+ */
+let quickCleanRunning = false;
+
+async function quickClean() {
+  if (quickCleanRunning) {
+    sendCmd('say', { text: '正忙着清呢', holdMs: 2500 });
+    return;
+  }
+  quickCleanRunning = true;
+  const say = (text, holdMs) => sendCmd('say', { text, holdMs: holdMs || 3500 });
+  say('我把垃圾扫一扫', 3000);
+  try {
+    const junk = await systemTools.scanJunk();
+    const ids = junk.ok
+      ? junk.categories.filter((c) => !c.special && !c.warning && c.files > 0).map((c) => c.id)
+      : [];
+    const cleaned = ids.length ? await systemTools.cleanJunk(ids) : { ok: true, freed: 0 };
+
+    const procs = await systemTools.scanProcesses();
+    const pids = procs.ok ? procs.processes.filter((p) => p.recommend).map((p) => p.pid) : [];
+    const killed = pids.length ? await systemTools.killProcesses(pids) : { ok: true, killed: 0 };
+
+    const freed = cleaned.ok ? cleaned.freed || 0 : 0;
+    const n = killed.ok ? killed.killed || 0 : 0;
+    if (!junk.ok || !cleaned.ok || !procs.ok || !killed.ok) {
+      console.error('[quickClean] 部分失败:', { junk, cleaned, procs, killed });
+      say('清了一部分，详情看控制台', 5000);
+      return;
+    }
+    if (!freed && !n) say('挺干净的，没啥要清', 3500);
+    else say('腾出 ' + fmtBytes(freed) + '，送走 ' + n + ' 个进程', 4500);
+  } catch (err) {
+    console.error('[quickClean] 失败:', err);
+    say('清理没成，看控制台', 4000);
+  } finally {
+    quickCleanRunning = false;
+  }
+}
+
 function runAction(action) {
   switch (action) {
     case 'openConfigFolder':
       openConfigFolder();
+      break;
+    case 'quickClean':
+      quickClean();
       break;
     case 'recenter':
       sendCmd('recenter');
@@ -657,8 +727,12 @@ function runAction(action) {
       refreshTray();   // 菜单里"隐藏它/显示它"的标签要跟着变
       break;
     case 'reset': {
-      // 这两个要重启才生效, 恢复默认时不该被抹掉
-      const keep = { disableGpu: cfg.disableGpu, focusable: cfg.focusable };
+      // 这两个要重启才生效; 启动项备份是"恢复"的唯一凭据, 恢复默认也不能抹掉
+      const keep = {
+        disableGpu: cfg.disableGpu,
+        focusable: cfg.focusable,
+        startupBackups: cfg.startupBackups || {}
+      };
       Object.assign(cfg, DEFAULT_CONFIG, keep);
       // DEFAULT_CONFIG.chatLines 是个共享的空数组, 拷贝一份, 免得以后哪儿就地 push 把它污染了
       cfg.chatLines = [];
@@ -885,6 +959,7 @@ function buildMenuTemplate() {
     { label: '起飞', v: 220 }
   ];
   return [
+    { label: '一键清理（垃圾 + 无用进程）', click: () => runAction('quickClean') },
     { label: '打开控制选项…', click: openPanel },
     {
       label: paused ? '继续活动' : '虫子暂时停止',
@@ -1064,16 +1139,73 @@ function createTray() {
 
 // ---------------------------------------------------------------- IPC
 
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return Math.round(n) + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+/**
+ * 面板传过来的 id / PID 不能在 IPC 边界上胡来: 全是数字或短字符串, 数量也设上限。
+ * 系统工具那边还会按白名单再查一遍, 这里是第一道门。
+ */
+function cleanList(v, kind, max) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (const item of v) {
+    if (kind === 'pid') {
+      const n = Number(item);
+      if (Number.isInteger(n) && n > 0 && out.indexOf(n) < 0) out.push(n);
+    } else if (typeof item === 'string' && item.length <= 120 && out.indexOf(item) < 0) {
+      out.push(item);
+    }
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 function setupIpc() {
   ipcMain.handle('pet:meta', () => meta);
   ipcMain.on('pet:ready', sendEnv);
   ipcMain.on('pet:menu', popupMenu);
 
   // ---- 控制台 ----
-  ipcMain.handle('panel:init', () => ({ cfg, meta, paused, configPath: CONFIG_PATH, configError }));
+  ipcMain.handle('panel:init', () => ({ cfg, meta, paused, configError }));
   ipcMain.on('panel:set', (_e, patch) => applyConfig(patch, 'panel'));
   ipcMain.on('panel:action', (_e, action) => runAction(action));
   ipcMain.on('panel:close', () => { if (panel && !panel.isDestroyed()) panel.close(); });
+
+  // ---- 系统关怀: 面板只能传 id / PID, 路径与进程名单全在主进程现扫现算 ----
+  ipcMain.handle('sys:scanJunk', () => systemTools.scanJunk());
+  ipcMain.handle('sys:cleanJunk', async (_e, ids) => {
+    const r = await systemTools.cleanJunk(cleanList(ids, 'id', 20));
+    if (r.ok && r.freed > 0) sendCmd('say', { text: '清掉 ' + fmtBytes(r.freed), holdMs: 4000 });
+    return r;
+  });
+  ipcMain.handle('sys:scanProcesses', () => systemTools.scanProcesses());
+  ipcMain.handle('sys:killProcesses', async (_e, pids) => {
+    const r = await systemTools.killProcesses(cleanList(pids, 'pid', 100));
+    if (r.ok && r.killed > 0) sendCmd('say', { text: '送走 ' + r.killed + ' 个进程', holdMs: 4000 });
+    return r;
+  });
+  ipcMain.handle('sys:scanStartup', () => systemTools.scanStartupItems());
+  ipcMain.handle('sys:setStartup', async (_e, items) => {
+    const patch = (Array.isArray(items) ? items : []).slice(0, 50)
+      .filter((x) => x && typeof x === 'object' && typeof x.id === 'string')
+      .map((x) => ({ id: x.id.slice(0, 120), enable: !!x.enable }));
+    if (!cfg.startupBackups || typeof cfg.startupBackups !== 'object') cfg.startupBackups = {};
+    const r = await systemTools.applyStartupItems(patch, cfg.startupBackups);
+    if (r.ok) { saveConfig(); syncPanel(); }
+    return r;
+  });
+  ipcMain.handle('sys:restoreStartup', async (_e, ids) => {
+    if (!cfg.startupBackups || typeof cfg.startupBackups !== 'object') cfg.startupBackups = {};
+    const r = await systemTools.restoreStartupItems(cleanList(ids, 'id', 50), cfg.startupBackups);
+    if (r.ok) { saveConfig(); syncPanel(); }
+    return r;
+  });
 
   // 只有鼠标真的压在虫子实体上时才接管鼠标, 其余时候让点击穿透到桌面
   ipcMain.on('pet:set-ignore-mouse', (_e, ignore) => {
